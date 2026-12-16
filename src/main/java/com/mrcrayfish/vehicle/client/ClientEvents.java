@@ -3,6 +3,7 @@ package com.mrcrayfish.vehicle.client;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mrcrayfish.vehicle.block.FluidPumpBlock;
+import com.mrcrayfish.vehicle.entity.TrailerEntity;
 import com.mrcrayfish.vehicle.init.ModBlocks;
 import com.mrcrayfish.vehicle.init.ModItems;
 import net.minecraft.client.renderer.RenderType;
@@ -15,6 +16,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraftforge.client.event.RenderHighlightEvent;
+import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 
 /**
@@ -22,6 +24,15 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
  */
 public class ClientEvents
 {
+    @SubscribeEvent
+    public void onClientTick(TickEvent.ClientTickEvent event)
+    {
+        if(event.phase == TickEvent.Phase.START)
+        {
+            TrailerEntity.onClientTickStart();
+        }
+    }
+
     @SubscribeEvent
     public void renderCustomBlockHighlights(RenderHighlightEvent.Block event)
     {

@@ -5,8 +5,6 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
-import net.minecraft.server.level.ChunkMap.TrackedEntity;
-import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
@@ -27,11 +25,37 @@ public abstract class TrailerEntity extends VehicleEntity
 {
     public static final EntityDataAccessor<Integer> PULLING_ENTITY = SynchedEntityData.defineId(TrailerEntity.class, EntityDataSerializers.INT);
 
+    // Monotonic per-side tick counters avoid client gameTime jumps from ClientboundSetTimePacket.
+    private static long clientTickId;
+    private static long serverTickId;
+
     private Entity pullingEntity;
     private int clientPendingPullingEntityId = -1;
 
+    private long lastOwnTickId = Long.MIN_VALUE;
+    private long savedOldTickId = Long.MIN_VALUE;
+    private double savedOldX;
+    private double savedOldY;
+    private double savedOldZ;
+    private float savedOldYRot;
+
     public float wheelRotation;
     public float prevWheelRotation;
+
+    public static void onClientTickStart()
+    {
+        clientTickId++;
+    }
+
+    public static void onServerTickStart()
+    {
+        serverTickId++;
+    }
+
+    private static long getCurrentTick(Level level)
+    {
+        return level.isClientSide() ? clientTickId : serverTickId;
+    }
 
     public TrailerEntity(EntityType<?> entityType, Level worldIn)
     {
@@ -61,6 +85,7 @@ public abstract class TrailerEntity extends VehicleEntity
             int requestedPullingEntityId = this.entityData.get(PULLING_ENTITY);
             if(requestedPullingEntityId == -1)
             {
+                this.clientPendingPullingEntityId = -1;
                 this.resetPullingOrMaybeTrailer();
             }
             else
@@ -73,20 +98,43 @@ public abstract class TrailerEntity extends VehicleEntity
     @Override
     public void onUpdateVehicle()
     {
-        if(this.level().isClientSide() && this.clientPendingPullingEntityId != -1)
+        long tickId = getCurrentTick(this.level());
+        this.lastOwnTickId = tickId;
+        if(this.savedOldTickId == tickId)
         {
-            Entity potentialPullingEntity = this.level().getEntity(this.clientPendingPullingEntityId);
-            if(potentialPullingEntity instanceof Player || (potentialPullingEntity instanceof VehicleEntity && ((VehicleEntity) potentialPullingEntity).canTowTrailer()))
-            {
-                this.clientPendingPullingEntityId = -1;
-                this.setPullingOrMaybeTrailer(potentialPullingEntity);
-            }
+            // Restore pre-move interpolation endpoints clobbered by setOldPosAndRot/baseTick when the puller ticked earlier this same tick.
+            this.xo = this.xOld = this.savedOldX;
+            this.yo = this.yOld = this.savedOldY;
+            this.zo = this.zOld = this.savedOldZ;
+            this.yRotO = this.savedOldYRot;
+            this.savedOldTickId = Long.MIN_VALUE;
         }
 
-        this.prevWheelRotation = this.wheelRotation;
-
-        Vec3 motion = this.getDeltaMovement();
-        this.setDeltaMovement(motion.x(), motion.y() - 0.08, motion.z());
+        if(this.level().isClientSide())
+        {
+            if(this.pullingEntity != null && this.pullingEntity.isRemoved())
+            {
+                this.pullingEntity = null;
+                this.savedOldTickId = Long.MIN_VALUE;
+                int syncedPullingId = this.entityData.get(PULLING_ENTITY);
+                if(syncedPullingId != -1)
+                {
+                    this.clientPendingPullingEntityId = syncedPullingId;
+                }
+            }
+            if(this.clientPendingPullingEntityId != -1)
+            {
+                Entity potentialPullingEntity = this.level().getEntity(this.clientPendingPullingEntityId);
+                if(potentialPullingEntity instanceof Player || (potentialPullingEntity instanceof VehicleEntity && ((VehicleEntity) potentialPullingEntity).canTowTrailer()))
+                {
+                    this.clientPendingPullingEntityId = -1;
+                    if(this.pullingEntity != potentialPullingEntity)
+                    {
+                        this.setPullingOrMaybeTrailer(potentialPullingEntity);
+                    }
+                }
+            }
+        }
 
         if(!this.level().isClientSide() && this.pullingEntity != null)
         {
@@ -103,6 +151,16 @@ public abstract class TrailerEntity extends VehicleEntity
             this.resetPullingOrMaybeTrailer();
         }
 
+        if(this.pullingEntity instanceof VehicleEntity)
+        {
+            return;
+        }
+
+        this.prevWheelRotation = this.wheelRotation;
+
+        Vec3 motion = this.getDeltaMovement();
+        this.setDeltaMovement(motion.x(), motion.y() - 0.08, motion.z());
+
         if(this.pullingEntity != null)
         {
             this.updatePullingMotion();
@@ -113,12 +171,68 @@ public abstract class TrailerEntity extends VehicleEntity
             this.setDeltaMovement(motion.x() * 0.75, motion.y(), motion.z() * 0.75);
             this.move(MoverType.SELF, this.getDeltaMovement());
         }
-        this.hurtMarked = true;
 
         this.checkInsideBlocks();
 
         float speed = (float) (Math.sqrt(Math.pow(this.getX() - this.xo, 2) + Math.pow(this.getY() - this.yo, 2) + Math.pow(this.getZ() - this.zo, 2)) * 20);
         wheelRotation -= 90F * (speed / 10F);
+    }
+
+    public void updateFromPuller()
+    {
+        if(this.pullingEntity == null)
+        {
+            return;
+        }
+
+        long tickId = getCurrentTick(this.level());
+        boolean trailerAlreadyTicked = this.lastOwnTickId == tickId;
+
+        double prevX = this.getX();
+        double prevY = this.getY();
+        double prevZ = this.getZ();
+
+        if(!trailerAlreadyTicked)
+        {
+            this.savedOldX = prevX;
+            this.savedOldY = prevY;
+            this.savedOldZ = prevZ;
+            // Set interpolation origin immediately too in case this trailer's own tick is skipped on a chunk border.
+            this.xo = this.xOld = prevX;
+            this.yo = this.yOld = prevY;
+            this.zo = this.zOld = prevZ;
+            this.yRotO = this.getYRot();
+        }
+
+        this.prevWheelRotation = this.wheelRotation;
+
+        Vec3 motion = this.getDeltaMovement();
+        this.setDeltaMovement(motion.x(), motion.y() - 0.08, motion.z());
+        this.updatePullingMotion();
+        this.checkInsideBlocks();
+
+        if(!trailerAlreadyTicked)
+        {
+            this.savedOldYRot = this.yRotO;
+            this.savedOldTickId = tickId;
+        }
+
+        float speed = (float) (Math.sqrt(Math.pow(this.getX() - prevX, 2) + Math.pow(this.getY() - prevY, 2) + Math.pow(this.getZ() - prevZ, 2)) * 20);
+        this.wheelRotation -= 90F * (speed / 10F);
+
+        if(trailerAlreadyTicked)
+        {
+            // When this trailer ticked before its puller, tickPassenger already ran earlier this tick; sync mounted riders to the new pose.
+            for(Entity passenger : this.getPassengers())
+            {
+                this.positionRider(passenger, Entity::setPos);
+            }
+        }
+
+        if(this.trailer != null && this.trailer.isAlive())
+        {
+            this.trailer.updateFromPuller();
+        }
     }
 
     private void updatePullingMotion()
@@ -155,22 +269,6 @@ public abstract class TrailerEntity extends VehicleEntity
         Vec3 motion = this.getDeltaMovement();
         this.setDeltaMovement(vec.x - this.getX(), motion.y(), vec.z - this.getZ());
         this.move(MoverType.SELF, this.getDeltaMovement());
-    }
-
-    @Override
-    public boolean broadcastToPlayer(ServerPlayer player)
-    {
-        if(this.pullingEntity != null)
-        {
-            TrackedEntity trackedPullingEntity = player.serverLevel().getChunkSource().chunkMap.entityMap.get(this.pullingEntity.getId());
-
-            if(!trackedPullingEntity.seenBy.contains(player.connection))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     @Override
@@ -214,6 +312,7 @@ public abstract class TrailerEntity extends VehicleEntity
                 this.entityData.set(PULLING_ENTITY, pulling.getId(), true);
             }
             this.pullingEntity = pulling;
+            this.lerpSteps = 0;
         }
         else
         {
@@ -222,6 +321,7 @@ public abstract class TrailerEntity extends VehicleEntity
                 this.entityData.set(PULLING_ENTITY, -1, true);
             }
             this.pullingEntity = null;
+            this.savedOldTickId = Long.MIN_VALUE;
         }
     }
 
@@ -235,12 +335,30 @@ public abstract class TrailerEntity extends VehicleEntity
     @OnlyIn(Dist.CLIENT)
     public void lerpTo(double x, double y, double z, float yaw, float pitch, int posRotationIncrements, boolean teleport)
     {
+        // Ignore RTT-lagged server snaps while pulled so client position tracks the puller directly;
+        // ClientPacketListener still updates VecDeltaCodec before calling lerpTo so detaching stays in sync.
+        if(this.pullingEntity != null)
+        {
+            this.lerpSteps = 0;
+            return;
+        }
         this.lerpX = x;
         this.lerpY = y;
         this.lerpZ = z;
         this.lerpYaw = (double) yaw;
         this.lerpPitch = (double) pitch;
         this.lerpSteps = 1;
+    }
+
+    @Override
+    @OnlyIn(Dist.CLIENT)
+    public void lerpMotion(double x, double y, double z)
+    {
+        if(this.pullingEntity != null)
+        {
+            return;
+        }
+        super.lerpMotion(x, y, z);
     }
 
     @Override

@@ -161,7 +161,7 @@ public abstract class LandVehicleEntity extends PoweredVehicleEntity
         }
         else
         {
-            this.turnAngle = 0F;
+            this.turnAngle = this.getTargetTurnAngle();
         }
 
         this.wheelAngle = this.turnAngle * Math.max(0.45F, 1.0F - Math.abs(this.currentSpeed / 20F));

@@ -363,6 +363,15 @@ public class CommonEvents
     }
 
     @SubscribeEvent
+    public void onServerTick(TickEvent.ServerTickEvent event)
+    {
+        if(event.phase == TickEvent.Phase.START)
+        {
+            TrailerEntity.onServerTickStart();
+        }
+    }
+
+    @SubscribeEvent
     public void onPlayerTick(TickEvent.PlayerTickEvent event)
     {
         if(event.phase == TickEvent.Phase.END)

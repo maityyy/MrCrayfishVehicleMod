@@ -283,6 +283,7 @@ public abstract class VehicleEntity extends Entity implements IEntityAdditionalS
             int requestedTrailerId = this.entityData.get(TRAILER);
             if(requestedTrailerId == -1)
             {
+                this.clientPendingTrailerId = -1;
                 this.setTrailerAndPulling(null);
             }
             else
@@ -296,7 +297,8 @@ public abstract class VehicleEntity extends Entity implements IEntityAdditionalS
     public void setRemoved(RemovalReason reason) {
         super.setRemoved(reason);
 
-        if(!this.level().isClientSide() && reason.shouldSave() && this.trailer != null)
+        // Unload attached trailers on chunk unload, player logout (UNLOADED_WITH_PLAYER has shouldSave() == false), and dimension change.
+        if(!this.level().isClientSide() && !reason.shouldDestroy() && this.trailer != null)
         {
             this.trailer.remove(RemovalReason.UNLOADED_WITH_PLAYER);
         }
@@ -314,19 +316,51 @@ public abstract class VehicleEntity extends Entity implements IEntityAdditionalS
         {
             ServerLevel serverLevel = (ServerLevel) this.level();
             Entity potentialTrailer = EntityType.loadEntityRecursive(this.serverPendingTrailerTag, serverLevel, entity -> {
-                serverLevel.addWithUUID(entity);
+                // Link before addWithUUID so ServerEntity captures PULLING_ENTITY in its initial trackedDataValues.
+                boolean linkedRoot = false;
+                if(this.trailer == null && entity instanceof TrailerEntity trailerEntity)
+                {
+                    this.setTrailerAndPulling(trailerEntity);
+                    linkedRoot = true;
+                }
+                if(!serverLevel.addWithUUID(entity))
+                {
+                    if(linkedRoot && this.trailer == entity)
+                    {
+                        this.setTrailerAndPulling(null);
+                    }
+                    return null;
+                }
                 return entity;
             });
-            this.setTrailerAndPulling((TrailerEntity) potentialTrailer);
+            if(potentialTrailer instanceof TrailerEntity trailerEntity && this.trailer != trailerEntity)
+            {
+                this.setTrailerAndPulling(trailerEntity);
+            }
             this.serverPendingTrailerTag = null;
         }
-        if(this.level().isClientSide() && this.clientPendingTrailerId != -1)
+        if(this.level().isClientSide())
         {
-            Entity potentialTrailer = this.level().getEntity(this.clientPendingTrailerId);
-            if(potentialTrailer instanceof TrailerEntity)
+            if(this.trailer != null && this.trailer.isRemoved())
             {
-                this.clientPendingTrailerId = -1;
-                this.setTrailerAndPulling((TrailerEntity) potentialTrailer);
+                this.trailer = null;
+                int syncedTrailerId = this.entityData.get(TRAILER);
+                if(syncedTrailerId != -1)
+                {
+                    this.clientPendingTrailerId = syncedTrailerId;
+                }
+            }
+            if(this.clientPendingTrailerId != -1)
+            {
+                Entity potentialTrailer = this.level().getEntity(this.clientPendingTrailerId);
+                if(potentialTrailer instanceof TrailerEntity)
+                {
+                    this.clientPendingTrailerId = -1;
+                    if(this.trailer != potentialTrailer)
+                    {
+                        this.setTrailerAndPulling((TrailerEntity) potentialTrailer);
+                    }
+                }
             }
         }
 
@@ -347,6 +381,12 @@ public abstract class VehicleEntity extends Entity implements IEntityAdditionalS
         super.tick();
         this.tickLerp();
         this.onUpdateVehicle();
+
+        // Drive towed trailers from the root puller so trailer motion never lags a tick behind due to EntityTickList order.
+        if(this.trailer != null && this.trailer.isAlive() && (!(this instanceof TrailerEntity trailerSelf) || !(trailerSelf.getPullingEntity() instanceof VehicleEntity)))
+        {
+            this.trailer.updateFromPuller();
+        }
     }
 
     protected abstract void onUpdateVehicle();
